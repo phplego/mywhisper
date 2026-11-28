@@ -24,10 +24,19 @@ static bool transcribe_send(SoupMessage* message, const std::string& api_key, co
     }
     const std::string auth = "Bearer " + api_key;
     soup_message_headers_append(soup_message_get_request_headers(message), "Authorization", auth.c_str());
+    // Async connects can try another address while the first one is still pending.
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_autoptr(GMainContextPusher) scope = g_main_context_pusher_new(context);
     g_autoptr(SoupSession) session = soup_session_new();
     g_autoptr(GError) error = nullptr;
     const gint64 started = g_get_monotonic_time();
-    g_autoptr(GBytes) response = soup_session_send_and_read(session, message, nullptr, &error);
+    g_autoptr(GAsyncResult) result = nullptr;
+    soup_session_send_and_read_async(session, message, G_PRIORITY_DEFAULT, nullptr,
+        +[](GObject*, GAsyncResult* completed, gpointer data) {
+            *static_cast<GAsyncResult**>(data) = G_ASYNC_RESULT(g_object_ref(completed));
+        }, &result);
+    while (!result) g_main_context_iteration(context, TRUE);
+    g_autoptr(GBytes) response = soup_session_send_and_read_finish(session, result, &error);
     g_print("%s request time: %.3f s\n", stage,
             (g_get_monotonic_time() - started) / static_cast<double>(G_USEC_PER_SEC));
     if (response) {
@@ -42,6 +51,10 @@ static bool transcribe_send(SoupMessage* message, const std::string& api_key, co
                            : "http " + std::to_string(status);
     }
     g_object_unref(message);
+    g_clear_object(&result);
+    g_clear_object(&session);
+    // HTTP/2 closes connections through callbacks on this context.
+    while (g_main_context_pending(context)) g_main_context_iteration(context, FALSE);
     return ok;
 }
 
