@@ -1,14 +1,16 @@
 #include "app_state.h"
 #include "audio_pipeline.h"
-#include "hotkey_x11.h"
-#include "overlay_ui.h"
+#include "input_client.h"
+#include "notification_ui.h"
 #include "tray_ui.h"
 #include "version.h"
-#include <X11/keysym.h>
+#include <glib-unix.h>
+#include <signal.h>
 #include <cstdio>
 #include <mutex>
 
 static constexpr const char* kRunStateNames[] = {"Idle", "Recording", "Transcribing"};
+static bool kExitFailed = false;
 static std::mutex kLogMutex; // Serializes messages from GTK and worker threads.
 
 // Prefixes one log message with local time and flushes it immediately.
@@ -39,16 +41,16 @@ static bool handle_cli_args(int argc, char** argv) {
     return false;
 }
 
-// Applies a run-state transition to the hotkey capture and visual overlay.
+// Applies a run-state transition to the input helper and notification.
 static void set_status(AppState* app, RunState next_status, const char* reason) {
     if (!app || app->status == next_status) return;
     const char* from = kRunStateNames[static_cast<int>(app->status)];
     const char* to = kRunStateNames[static_cast<int>(next_status)];
     if (reason && *reason) g_print("status: %s -> %s (%s)\n", from, to, reason);
     else g_print("status: %s -> %s\n", from, to);
-    hotkey_x11_capture_escape(app, next_status == RunState::Recording);
     app->status = next_status;
-    overlay_ui_set_status(app, next_status);
+    input_helper_update(app);
+    notification_ui_update();
 }
 
 // Refreshes prompt-dependent tray controls after settings change.
@@ -62,11 +64,6 @@ static void on_toggle_recording(AppState* app) {
     audio_pipeline_toggle_recording(app);
 }
 
-// Stops the current recording without submitting its audio.
-static void on_cancel_recording(AppState* app) {
-    audio_pipeline_stop_recording(app, true);
-}
-
 // Presents the singleton settings window from the tray menu.
 static void on_open_settings(AppState* app) {
     GApplication* gapp = g_application_get_default();
@@ -74,18 +71,20 @@ static void on_open_settings(AppState* app) {
     app_settings_show_window(GTK_APPLICATION(gapp), app, gtk_get_current_event_time());
 }
 
-// Cancels child processes and requests application termination.
+// Prevent new work as soon as quit is requested.
 static void on_quit(AppState* app) {
-    audio_pipeline_cancel_processes(app);
+    app->shutting_down = true;
     GApplication* gapp = g_application_get_default();
     if (gapp) g_application_quit(gapp);
 }
 
-// Releases UI, X11, audio, and timer resources owned by the application state.
+// Releases UI, input, audio, and timer resources owned by the application state.
 static void on_app_shutdown(GApplication*, gpointer user_data) {
     auto* app = static_cast<AppState*>(user_data);
     if (!app) return;
+    kExitFailed = app->exit_failed;
     app->shutting_down = true;
+    audio_pipeline_cancel_processes(app);
     if (app->ui.menu) {
         gtk_widget_destroy(app->ui.menu);
         app->ui.menu = nullptr;
@@ -94,12 +93,8 @@ static void on_app_shutdown(GApplication*, gpointer user_data) {
         g_object_unref(app->ui.indicator);
         app->ui.indicator = nullptr;
     }
-    overlay_ui_shutdown(app);
-    if (app->hotkey.display) {
-        hotkey_x11_capture_escape(app, false);
-        XCloseDisplay(app->hotkey.display);
-        app->hotkey.display = nullptr;
-    }
+    notification_ui_shutdown();
+    input_helper_shutdown();
     audio_pipeline_shutdown(app);
     while (g_main_context_pending(nullptr)) {
         g_main_context_iteration(nullptr, FALSE);
@@ -120,13 +115,15 @@ static void on_startup(GApplication* application, gpointer user_data) {
         nullptr
     );
     g_print("mywhisper-gtk v%s\n", kAppVersion);
+    if (!input_helper_init()) {
+        kExitFailed = true;
+        g_application_quit(application);
+        return;
+    }
     auto* app = new AppState();
     g_mutex_init(&app->audio.audio_mutex);
     GtkSettings* gtk_settings = gtk_settings_get_default();
     if (gtk_settings) g_object_set(gtk_settings, "gtk-menu-images", TRUE, nullptr);
-    app->hotkey.display = XOpenDisplay(nullptr);
-    if (!app->hotkey.display) g_error("XOpenDisplay failed. This minimal version requires X11 session.");
-    app->hotkey.esc = XKeysymToKeycode(app->hotkey.display, XK_Escape);
     app->ui.idle_icon_path = settings_store_find_icon_path("icons/icon_idle.svg");
     app->ui.recording_icon_paths = {
         settings_store_find_icon_path("icons/icon_recording_1.svg"),
@@ -140,9 +137,7 @@ static void on_startup(GApplication* application, gpointer user_data) {
     };
     settings_store_set_prompt_change_hook(on_prompts_changed);
     settings_store_load_persisted_state(app);
-    hotkey_x11_refresh_trigger_key(app);
     audio_pipeline_set_status_handler(set_status);
-    hotkey_x11_set_handlers(on_toggle_recording, on_cancel_recording);
     tray_ui_set_handlers({on_toggle_recording, on_open_settings, on_quit});
     app->ui.indicator = app_indicator_new(
         "mywhisper-gtk-indicator",
@@ -153,7 +148,7 @@ static void on_startup(GApplication* application, gpointer user_data) {
     app_indicator_set_status(app->ui.indicator, APP_INDICATOR_STATUS_ACTIVE);
     app_indicator_set_title(app->ui.indicator, "MicRec");
     tray_ui_rebuild_menu(app);
-    overlay_ui_init(app);
+    notification_ui_init(app);
     g_timeout_add(
         100,
         +[](gpointer user_data) -> gboolean {
@@ -163,8 +158,13 @@ static void on_startup(GApplication* application, gpointer user_data) {
         app
     );
     g_signal_connect(application, "shutdown", G_CALLBACK(on_app_shutdown), app);
+    for (int signal : {SIGTERM, SIGINT})
+        g_unix_signal_add(signal, +[](gpointer data) -> gboolean {
+            on_quit(static_cast<AppState*>(data));
+            return G_SOURCE_REMOVE;
+        }, app);
     g_timeout_add(220, tray_ui_tick, app);
-    g_timeout_add(20, hotkey_x11_poll, app);
+    g_timeout_add(100, input_helper_poll, app);
 }
 
 // Accepts activation requests; all persistent setup belongs to startup.
@@ -183,5 +183,5 @@ int main(int argc, char** argv) {
         g_print("mywhisper-gtk is already running. Exiting...\n");
     }
     g_object_unref(app);
-    return status;
+    return kExitFailed ? 1 : status;
 }

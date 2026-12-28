@@ -1,8 +1,7 @@
 #include "audio_pipeline.h"
 #include "transcribe.h"
 
-#include <X11/keysym.h>
-#include <X11/extensions/XTest.h>
+#include "input_client.h"
 #include <signal.h>
 #include <unistd.h>
 #include <errno.h>
@@ -32,43 +31,6 @@ static void audio_pipeline_set_status(AppState* app, RunState status, const char
     }
 }
 
-// Copies transcript text to both clipboard selections used by X11 applications.
-static bool audio_pipeline_copy_to_clipboard(const std::string& text) {
-    GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
-    GtkClipboard* primary = gtk_clipboard_get(GDK_SELECTION_PRIMARY);
-    if (!clipboard && !primary) return false;
-    if (clipboard) {
-        gtk_clipboard_set_text(clipboard, text.c_str(), -1);
-        gtk_clipboard_store(clipboard);
-    }
-    if (primary) {
-        gtk_clipboard_set_text(primary, text.c_str(), -1);
-        gtk_clipboard_store(primary);
-    }
-    return true;
-}
-
-// Synthesizes Shift+Insert so the focused application pastes the transcript.
-static bool audio_pipeline_trigger_paste(AppState* app) {
-    if (!app || !app->hotkey.display) return false;
-    const KeyCode shift = XKeysymToKeycode(app->hotkey.display, XK_Shift_L);
-    const KeyCode insert = XKeysymToKeycode(app->hotkey.display, XK_Insert);
-    if (shift == 0 || insert == 0) return false;
-    constexpr gulong kStepDelayUs = 12000; // Gives target applications time to observe each key edge.
-    XTestFakeKeyEvent(app->hotkey.display, shift, True, CurrentTime);
-    XSync(app->hotkey.display, False);
-    g_usleep(kStepDelayUs);
-    XTestFakeKeyEvent(app->hotkey.display, insert, True, CurrentTime);
-    XSync(app->hotkey.display, False);
-    g_usleep(kStepDelayUs);
-    XTestFakeKeyEvent(app->hotkey.display, insert, False, CurrentTime);
-    XSync(app->hotkey.display, False);
-    g_usleep(kStepDelayUs);
-    XTestFakeKeyEvent(app->hotkey.display, shift, False, CurrentTime);
-    XSync(app->hotkey.display, False);
-    return true;
-}
-
 struct TranscriptionResult {
     AppState* app = nullptr;
     bool ok = false;
@@ -84,30 +46,14 @@ static gboolean audio_pipeline_on_transcription_ready(gpointer user_data) {
         return G_SOURCE_REMOVE;
     }
     auto* app = result->app;
-    app->audio.transcription_thread = nullptr;
+    audio_pipeline_join_thread(&app->audio.transcription_thread);
     if (app->shutting_down) {
         delete result;
         return G_SOURCE_REMOVE;
     }
     audio_pipeline_set_status(app, RunState::Idle, "transcription finished");
     if (result->ok) {
-        const bool copied = audio_pipeline_copy_to_clipboard(result->text);
-        if (copied) {
-            constexpr guint kPasteDelayMs = 160; // Lets clipboard ownership settle before synthetic paste.
-            g_timeout_add_full(
-                G_PRIORITY_DEFAULT,
-                kPasteDelayMs,
-                +[](gpointer data) -> gboolean {
-                    auto* delayed_app = static_cast<AppState*>(data);
-                    const bool pasted = audio_pipeline_trigger_paste(delayed_app);
-                    g_print("autopaste: %s\n", pasted ? "ok" : "failed");
-                    return G_SOURCE_REMOVE;
-                },
-                app,
-                nullptr
-            );
-        }
-        g_print("clipboard: %s\n", copied ? "ok" : "failed");
+        input_helper_copy_and_paste(result->text);
     } else {
         g_printerr("transcription failed: %s\n", result->error.c_str());
     }
@@ -134,7 +80,7 @@ static gpointer audio_pipeline_transcription_thread(gpointer data) {
         result->ok = transcribe_with_openai(job->audio_data, job->api_key, job->prompt, &result->text, &result->error);
     }
     delete job;
-    g_main_context_invoke(nullptr, audio_pipeline_on_transcription_ready, result);
+    g_idle_add_full(G_PRIORITY_DEFAULT, audio_pipeline_on_transcription_ready, result, nullptr);
     return nullptr;
 }
 
@@ -228,20 +174,16 @@ static void audio_pipeline_on_recorder_exit(GPid pid, gint, gpointer user_data) 
         g_spawn_close_pid(pid);
         return;
     }
-    audio_pipeline_set_status(app, RunState::Idle, "recording pipeline finished");
+    if (!app->shutting_down) audio_pipeline_set_status(app, RunState::Idle, "recording pipeline finished");
     app->audio.encoder_pid = 0;
-    if (app->audio.recorder_reader_thread) {
-        g_thread_join(app->audio.recorder_reader_thread);
-        app->audio.recorder_reader_thread = nullptr;
-    }
+    audio_pipeline_join_thread(&app->audio.recorder_reader_thread);
     std::vector<unsigned char> audio_data;
     g_mutex_lock(&app->audio.audio_mutex);
-    audio_data = app->audio.audio_buffer;
-    app->audio.audio_buffer.clear();
+    audio_data.swap(app->audio.audio_buffer);
     g_mutex_unlock(&app->audio.audio_mutex);
     const bool canceled = app->audio.cancel_requested;
     app->audio.cancel_requested = false;
-    if (canceled) {
+    if (canceled || app->shutting_down) {
         g_print("recording canceled\n");
     } else {
         audio_pipeline_start_transcription_async(app, std::move(audio_data));
@@ -252,13 +194,13 @@ static void audio_pipeline_on_recorder_exit(GPid pid, gint, gpointer user_data) 
 // Requests the recorder to stop and records whether its audio should be discarded.
 void audio_pipeline_stop_recording(AppState* app, bool canceled) {
     if (!app || app->status != RunState::Recording || app->audio.recorder_pid <= 0) return;
-    app->audio.cancel_requested = canceled;
+    app->audio.cancel_requested |= canceled;
     audio_pipeline_request_stop_pid(&app->audio.recorder_pid);
 }
 
 // Starts arecord and pipes its raw PCM output through opusenc.
 static void audio_pipeline_start_recording(AppState* app) {
-    if (!app || app->status != RunState::Idle) return;
+    if (!app || app->status != RunState::Idle || input_helper_paste_busy()) return;
     const char* MAX_REC_DURATION = "120"; // Hard recording limit in seconds.
     gchar* argv[] = {
         const_cast<gchar*>("arecord"), const_cast<gchar*>("-q"), const_cast<gchar*>("-f"), const_cast<gchar*>("S16_LE"),
@@ -323,7 +265,7 @@ static void audio_pipeline_start_recording(AppState* app) {
 
 // Starts recording from idle or submits the current recording for transcription.
 void audio_pipeline_toggle_recording(AppState* app) {
-    if (!app) return;
+    if (!app || app->shutting_down) return;
     if (app->status == RunState::Recording) {
         audio_pipeline_stop_recording(app, false);
     } else if (app->status == RunState::Idle) {

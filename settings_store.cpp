@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <errno.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <utility>
 
 static void (*kStorePromptChangeHook)(AppState*) = nullptr;
 
@@ -117,35 +120,24 @@ bool settings_store_enable_autostart() {
 }
 
 // Serializes general settings to their GLib key file.
-static void settings_store_save_app_settings(const AppState* app) {
-    if (!app) return;
+static bool settings_store_save_app_settings(AppState* app, SettingsState settings) {
     const std::string path = settings_store_get_settings_store_path();
-    if (path.empty()) return;
-    gchar* dir = g_path_get_dirname(path.c_str());
-    if (!dir) return;
-    const int mk_ok = g_mkdir_with_parents(dir, 0700);
-    g_free(dir);
-    if (mk_ok != 0) return;
-    GKeyFile* key_file = g_key_file_new();
-    g_key_file_set_string(key_file, "settings", "openai_api_key", app->settings.openai_api_key.c_str());
-    g_key_file_set_string(key_file, "settings", "trigger_modifier", app->settings.trigger_modifier.c_str());
-    g_key_file_set_integer(key_file, "settings", "trigger_press_window_ms", app->settings.trigger_press_window_ms);
-    g_key_file_set_integer(key_file, "settings", "additional_trigger_code", app->settings.additional_trigger_code);
-    g_key_file_set_integer(key_file, "settings", "additional_trigger_modifiers", app->settings.additional_trigger_modifiers);
-    g_key_file_set_string(key_file, "settings", "additional_trigger_label", app->settings.additional_trigger_label.c_str());
-    gsize data_size = 0;
-    GError* serialize_error = nullptr;
-    gchar* data = g_key_file_to_data(key_file, &data_size, &serialize_error);
-    if (!data) {
-        g_clear_error(&serialize_error);
-        g_key_file_free(key_file);
-        return;
-    }
-    GError* write_error = nullptr;
-    const gboolean write_ok = g_file_set_contents(path.c_str(), data, data_size, &write_error);
-    if (!write_ok) g_clear_error(&write_error);
-    g_free(data);
-    g_key_file_free(key_file);
+    if (path.empty()) return false;
+    g_autofree char* dir = g_path_get_dirname(path.c_str());
+    if (g_mkdir_with_parents(dir, 0700) != 0) return false;
+    g_autoptr(GKeyFile) key_file = g_key_file_new();
+    g_key_file_set_string(key_file, "settings", "openai_api_key", settings.openai_api_key.c_str());
+    g_key_file_set_string(key_file, "settings", "trigger_modifier", settings.trigger_modifier.c_str());
+    g_key_file_set_integer(key_file, "settings", "trigger_press_window_ms", settings.trigger_press_window_ms);
+    g_key_file_set_integer(key_file, "settings", "additional_trigger_code", settings.additional_trigger_code);
+    g_key_file_set_integer(key_file, "settings", "additional_trigger_modifiers", settings.additional_trigger_modifiers);
+    g_key_file_set_string(key_file, "settings", "additional_trigger_label", settings.additional_trigger_label.c_str());
+    gsize size = 0;
+    g_autofree char* data = g_key_file_to_data(key_file, &size, nullptr);
+    if (!data || !g_file_set_contents_full(path.c_str(), data, size, G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr))
+        return false;
+    app->settings = std::move(settings);
+    return true;
 }
 
 // Loads and normalizes general settings from their GLib key file.
@@ -156,11 +148,17 @@ static void settings_store_load_app_settings(AppState* app) {
     app->settings.trigger_press_window_ms = 500;
     const std::string path = settings_store_get_settings_store_path();
     if (path.empty() || !g_file_test(path.c_str(), G_FILE_TEST_EXISTS)) return;
-    GError* load_error = nullptr;
+    // Restrict settings created by older releases without following a symlink.
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat info{};
+    bool private_file = fd >= 0 && fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+        ((info.st_mode & 0777) == 0600 || fchmod(fd, 0600) == 0);
+    g_autoptr(GMappedFile) file = private_file ? g_mapped_file_new_from_fd(fd, FALSE, nullptr) : nullptr;
+    if (fd >= 0) close(fd);
+    if (!file) { g_printerr("Cannot securely read settings file\n"); return; }
     GKeyFile* key_file = g_key_file_new();
-    const gboolean ok = g_key_file_load_from_file(key_file, path.c_str(), G_KEY_FILE_NONE, &load_error);
-    if (!ok) {
-        g_clear_error(&load_error);
+    g_autoptr(GBytes) contents = g_mapped_file_get_bytes(file);
+    if (!g_key_file_load_from_bytes(key_file, contents, G_KEY_FILE_NONE, nullptr)) {
         g_key_file_free(key_file);
         return;
     }
@@ -181,7 +179,7 @@ static void settings_store_load_app_settings(AppState* app) {
     int code = g_key_file_get_integer(key_file, "settings", "additional_trigger_code", nullptr);
     app->settings.additional_trigger_code = code >= 8 && code <= 255 ? code : 0;
     app->settings.additional_trigger_modifiers = g_key_file_get_integer(key_file, "settings", "additional_trigger_modifiers", nullptr)
-        & (ShiftMask | ControlMask | Mod1Mask | Mod4Mask);
+        & (GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_MOD4_MASK);
     gchar* label = g_key_file_get_string(key_file, "settings", "additional_trigger_label", nullptr);
     app->settings.additional_trigger_label = label ? label : "";
     g_free(label);
@@ -372,9 +370,9 @@ bool settings_store_set_openai_api_key(AppState* app, const char* api_key) {
     if (!app || !api_key) return false;
     const std::string clean_key = settings_store_trim_text(api_key);
     if (clean_key == app->settings.openai_api_key) return true;
-    app->settings.openai_api_key = clean_key;
-    settings_store_save_app_settings(app);
-    return true;
+    auto settings = app->settings;
+    settings.openai_api_key = clean_key;
+    return settings_store_save_app_settings(app, std::move(settings));
 }
 
 // Returns the configured trigger modifier or its default.
@@ -387,17 +385,18 @@ bool settings_store_set_trigger_modifier(AppState* app, const char* modifier) {
     if (!app) return false;
     const std::string clean = settings_store_normalize_trigger_modifier(modifier);
     if (clean == app->settings.trigger_modifier) return true;
-    app->settings.trigger_modifier = clean;
-    settings_store_save_app_settings(app);
-    return true;
+    auto settings = app->settings;
+    settings.trigger_modifier = clean;
+    return settings_store_save_app_settings(app, std::move(settings));
 }
 
 // Saves an optional physical key independently of the double-modifier trigger.
 void settings_store_set_additional_trigger(AppState* app, int code, const char* label, unsigned modifiers) {
-    app->settings.additional_trigger_code = code >= 8 && code <= 255 ? code : 0;
-    app->settings.additional_trigger_label = label ? label : "";
-    app->settings.additional_trigger_modifiers = code ? modifiers & (ShiftMask | ControlMask | Mod1Mask | Mod4Mask) : 0;
-    settings_store_save_app_settings(app);
+    auto settings = app->settings;
+    settings.additional_trigger_code = code >= 8 && code <= 255 ? code : 0;
+    settings.additional_trigger_label = label ? label : "";
+    settings.additional_trigger_modifiers = code ? modifiers & (GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_MOD4_MASK) : 0;
+    if (!settings_store_save_app_settings(app, std::move(settings))) g_printerr("Failed to save additional trigger\n");
 }
 
 // Returns the configured double-press window or its default.
@@ -410,7 +409,7 @@ bool settings_store_set_trigger_press_window_ms(AppState* app, int window_ms) {
     if (!app) return false;
     const int clean = settings_store_normalize_trigger_window_ms(window_ms);
     if (clean == app->settings.trigger_press_window_ms) return true;
-    app->settings.trigger_press_window_ms = clean;
-    settings_store_save_app_settings(app);
-    return true;
+    auto settings = app->settings;
+    settings.trigger_press_window_ms = clean;
+    return settings_store_save_app_settings(app, std::move(settings));
 }

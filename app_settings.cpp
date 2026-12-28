@@ -1,5 +1,5 @@
 #include "app_state.h"
-#include "hotkey_x11.h"
+#include "input_client.h"
 #include "version.h"
 #include <cstddef>
 #include <string>
@@ -31,8 +31,8 @@ static void capture_additional_trigger(GtkButton*, gpointer) {
     GtkWidget* label = gtk_label_new("Press a key or hold Ctrl, Shift, Alt or Super and press a key.");
     gtk_container_set_border_width(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), 16);
     gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), label);
-    app->hotkey.capturing_trigger = true;
-    hotkey_x11_refresh_additional_key(app);
+    app->capturing_trigger = true;
+    input_helper_update(app);
     g_signal_connect(dialog, "key-press-event", G_CALLBACK(+[](GtkWidget* dialog, GdkEventKey* event, gpointer data) -> gboolean {
         if (event->is_modifier) return TRUE;
         if (event->keyval == GDK_KEY_Escape) return FALSE;
@@ -40,12 +40,12 @@ static void capture_additional_trigger(GtkButton*, gpointer) {
         const char* name = gdk_keyval_name(event->keyval);
         std::string label = name && event->keyval != GDK_KEY_VoidSymbol && event->keyval != 0
             ? name : "Key " + std::to_string(event->hardware_keycode);
-        unsigned modifiers = event->state & (ShiftMask | ControlMask | Mod1Mask | Mod4Mask);
+        unsigned modifiers = event->state & (GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_MOD4_MASK);
         std::string prefix;
-        if (modifiers & ControlMask) prefix += "Ctrl+";
-        if (modifiers & Mod1Mask) prefix += "Alt+";
-        if (modifiers & ShiftMask) prefix += "Shift+";
-        if (modifiers & Mod4Mask) prefix += "Super+";
+        if (modifiers & GDK_CONTROL_MASK) prefix += "Ctrl+";
+        if (modifiers & GDK_MOD1_MASK) prefix += "Alt+";
+        if (modifiers & GDK_SHIFT_MASK) prefix += "Shift+";
+        if (modifiers & GDK_MOD4_MASK) prefix += "Super+";
         label = prefix + label;
         settings_store_set_additional_trigger(app, event->hardware_keycode, label.c_str(), modifiers);
         gtk_dialog_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
@@ -54,14 +54,14 @@ static void capture_additional_trigger(GtkButton*, gpointer) {
     gtk_widget_show_all(dialog);
     gtk_dialog_run(GTK_DIALOG(dialog));
     gtk_widget_destroy(dialog);
-    app->hotkey.capturing_trigger = false;
-    hotkey_x11_refresh_additional_key(app);
+    app->capturing_trigger = false;
+    input_helper_update(app);
     sync_additional_trigger();
 }
 
 static void clear_additional_trigger(GtkButton*, gpointer) {
     settings_store_set_additional_trigger(kSettingsAppState, 0, "");
-    hotkey_x11_refresh_additional_key(kSettingsAppState);
+    input_helper_update(kSettingsAppState);
     sync_additional_trigger();
 }
 
@@ -279,12 +279,17 @@ static void app_settings_on_openai_api_key_changed(GtkEditable*, gpointer) {
         return;
     }
     const gchar* key = gtk_entry_get_text(GTK_ENTRY(kSettingsOpenAiApiKeyEntry));
-    if (!settings_store_set_openai_api_key(kSettingsAppState, key ? key : "")) {
+    const bool saved = settings_store_set_openai_api_key(kSettingsAppState, key ? key : "");
+    gtk_entry_set_icon_from_icon_name(GTK_ENTRY(kSettingsOpenAiApiKeyEntry), GTK_ENTRY_ICON_SECONDARY,
+        saved ? nullptr : "dialog-warning-symbolic");
+    gtk_entry_set_icon_tooltip_text(GTK_ENTRY(kSettingsOpenAiApiKeyEntry), GTK_ENTRY_ICON_SECONDARY,
+        saved ? nullptr : "Could not save the API key");
+    if (!saved) {
         g_printerr("failed to save OpenAI API Key\n");
     }
 }
 
-// Persists a new trigger modifier and refreshes its X11 keycode.
+// Persists a new trigger modifier and updates the input helper.
 static void app_settings_on_trigger_modifier_changed(GtkComboBoxText* combo, gpointer) {
     if (!kSettingsAppState || !combo) return;
     const gchar* modifier = gtk_combo_box_get_active_id(GTK_COMBO_BOX(combo));
@@ -292,7 +297,7 @@ static void app_settings_on_trigger_modifier_changed(GtkComboBoxText* combo, gpo
     if (!settings_store_set_trigger_modifier(kSettingsAppState, modifier)) {
         g_printerr("failed to save trigger key\n");
     } else if (changed) {
-        hotkey_x11_refresh_trigger_key(kSettingsAppState);
+        input_helper_update(kSettingsAppState);
     }
 }
 

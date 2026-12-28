@@ -2,12 +2,11 @@
 
 #include <gtk/gtk.h>
 #include <libayatana-appindicator/app-indicator.h>
-#include <X11/Xlib.h>
 
 #include <string>
 #include <vector>
 
-enum class RunState { Idle = 0, Recording = 1, Transcribing = 2 }; // Drives tray and overlay presentation.
+enum class RunState { Idle = 0, Recording = 1, Transcribing = 2 }; // Drives tray and notification presentation.
 
 struct CustomPrompt {
     std::string title;
@@ -27,19 +26,6 @@ struct UiState {
     std::vector<std::string> transcribing_icon_paths;
 };
 
-struct HotkeyState {
-    Display* display = nullptr; // Dedicated X11 connection used for polling and synthetic input.
-    KeyCode trigger_key = 0; // Configured Ctrl, Shift, or Alt keycode.
-    KeyCode esc = 0; // Escape keycode captured only while recording.
-    bool trigger_key_down = false;
-    bool esc_down = false;
-    bool esc_captured = false;
-    KeyCode additional_key = 0;
-    bool additional_key_down = false;
-    bool capturing_trigger = false;
-    gint64 last_trigger_press_ms = 0; // Monotonic timestamp used for double-press detection.
-};
-
 struct AudioState {
     GPid recorder_pid = 0; // arecord child process.
     GPid encoder_pid = 0; // opusenc child process.
@@ -54,8 +40,8 @@ struct SettingsState {
     std::string openai_api_key;
     std::string trigger_modifier = "ctrl";
     int trigger_press_window_ms = 500;
-    int additional_trigger_code = 0; // Captured X11 keycode; 0 disables it.
-    unsigned additional_trigger_modifiers = 0; // X11 Shift/Ctrl/Alt/Super mask.
+    int additional_trigger_code = 0; // GDK hardware keycode (evdev + 8); 0 disables it.
+    unsigned additional_trigger_modifiers = 0; // GDK Shift/Ctrl/Alt/Super mask.
     std::string additional_trigger_label;
     std::vector<CustomPrompt> custom_prompts;
     int active_prompt_index = -1; // -1 disables text post-processing.
@@ -63,10 +49,11 @@ struct SettingsState {
 
 struct AppState {
     UiState ui;
-    HotkeyState hotkey;
+    bool capturing_trigger = false; // Temporarily suspend global triggers while choosing a shortcut.
     AudioState audio;
     SettingsState settings;
     RunState status = RunState::Idle;
+    bool exit_failed = false;
     bool shutting_down = false; // Prevents worker completion from touching torn-down UI.
 };
 
